@@ -1,0 +1,6 @@
+Les capteurs de température (s2, s3, s4) et la pression statique s11 augmentent à l’approche de la panne, 
+tandis que la pression P30 (s7) et le ratio s12 diminuent, 
+ce qui est cohérent avec une dégradation du compresseur haute pression. 
+La dégradation reste faible jusqu’à environ 100 cycles avant la panne puis s’accélère, 
+ce qui justifie le plafonnement de la RUL à 125. 
+Le bruit important d’un cycle à l’autre motive l’utilisation de features calculées sur une fenêtre glissante

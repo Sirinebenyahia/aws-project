@@ -1,0 +1,4 @@
+Modèle,RMSE validation,RMSE test,Score NASA test
+Naïf,41.7,,
+XGBoost,12.7,13.5,262.0
+LSTM,13.5,15.2,333.0
