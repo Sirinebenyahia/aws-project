@@ -48,20 +48,35 @@ class Etat(TypedDict, total=False):
     llm: str
 
 
+MODELES_SECOURS = ["Qwen/Qwen2.5-7B-Instruct", "meta-llama/Llama-3.1-8B-Instruct", "openai/gpt-oss-20b"]
+_modele_ok = {}
+
+
 def appeler_llm(messages, max_tokens=500):
+    """Essaie HF_MODEL puis des modèles de secours ; None si aucun LLM n'est disponible."""
     if not HF_TOKEN:
         return None
-    req = urllib.request.Request(
-        HF_URL, method="POST",
-        data=json.dumps({"model": HF_MODEL, "messages": messages, "max_tokens": max_tokens,
-                         "temperature": 0.2}).encode(),
-        headers={"Authorization": f"Bearer {HF_TOKEN}", "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            return json.loads(r.read())["choices"][0]["message"]["content"].strip()
-    except Exception as e:                    # LLM indisponible : on continue sans
-        print("LLM indisponible :", e)
-        return None
+    candidats = [_modele_ok.get("nom")] if _modele_ok.get("nom") else []
+    candidats += [m for m in [HF_MODEL] + MODELES_SECOURS if m not in candidats]
+    for modele in candidats:
+        req = urllib.request.Request(
+            HF_URL, method="POST",
+            data=json.dumps({"model": modele, "messages": messages, "max_tokens": max_tokens,
+                             "temperature": 0.2}).encode(),
+            headers={"Authorization": f"Bearer {HF_TOKEN}", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=40) as r:
+                texte = json.loads(r.read())["choices"][0]["message"]["content"].strip()
+            _modele_ok["nom"] = modele
+            return texte
+        except Exception as ex:               # modèle indisponible : on essaie le suivant
+            detail = ex.read().decode()[:200] if hasattr(ex, "read") else ""
+            print(f"LLM {modele} indisponible : {ex} {detail}")
+    return None
+
+
+def nom_llm():
+    return _modele_ok.get("nom", HF_MODEL)
 
 
 # ---------------- noeuds ----------------
@@ -103,7 +118,7 @@ def n_redaction(e: Etat) -> Etat:
             "avec leur référence, et le délai imposé par la priorité)"}])
     m = re.search(r"ANALYSE\s*:?(.*?)ACTIONS\s*:?(.*)", texte or "", re.S | re.I)
     if m:
-        analyse, actions, redige = m.group(1).strip(), m.group(2).strip(), f"agent IA ({HF_MODEL})"
+        analyse, actions, redige = m.group(1).strip(), m.group(2).strip(), f"agent IA ({nom_llm()})"
     else:
         noms = ", ".join(f["nom"] for f in facteurs[:3]) or "non disponible"
         analyse = (f"RUL prédite de {rul:.0f} cycles (seuil rouge : 30). Les capteurs qui tirent le plus la "
@@ -143,24 +158,70 @@ def n_reponse(e: Etat) -> Etat:
         {"role": "system", "content": SYSTEME},
         {"role": "user", "content": f"FAITS :\n{json.dumps(faits, ensure_ascii=False, default=str)}\n\n"
                                     f"EXTRAITS DU MANUEL :\n{extraits}\n\nQUESTION : {e['question']}"}])
-    q = e["question"].lower()
-    if rep is None and "flotte" in h and not re.search(r"critique|rouge|orange|flotte|moteur|état|etat|panne|rul", q):
-        rep = ("Je suis l'agent de maintenance de la flotte turbofan. Je peux vous dire quels moteurs sont "
-               "critiques, expliquer pourquoi un moteur est rouge (capteurs en cause) et indiquer la procédure "
-               "du manuel. Exemples : « Quels moteurs sont critiques ? », « Pourquoi le moteur 31 est rouge ? ». "
-               "(Mode sans LLM : configurez HF_TOKEN pour des réponses rédigées.)")
     if rep is None:
-        if "flotte" in h:
-            f = h["flotte"]
-            rep = (f"Flotte : {len(f.get('vert', []))} vert, {len(f.get('orange', []))} orange, "
-                   f"{len(f.get('rouge', []))} rouge. Moteurs rouges : "
-                   f"{', '.join(f'{u} (RUL {r:.0f})' for u, r in f.get('rouge', [])) or 'aucun'}.")
-        else:
-            fac = ", ".join(f"{x['nom']} ({x['contribution_cycles']:+.1f})" for x in e["diag"].get("facteurs", []))
-            rep = (f"Moteur {e['unit']} : RUL {h['rul']:.0f} cycles, statut {h['statut']}. "
-                   f"Capteurs en cause : {fac or 'non disponible'}. "
-                   f"Sections utiles : {', '.join(s['ref'] for s in e['sections'])}. (LLM non configuré)")
+        rep = reponse_sans_llm(e, h)
     return {"reponse": rep}
+
+
+def _etapes(sections, ref_prefixes=("HPC", "FAN", "LPC", "HPT", "LPT")):
+    sec = next((x for x in sections if x["ref"].split("-")[0] in ref_prefixes), None)
+    if not sec:
+        return None, []
+    return sec["ref"], re.findall(r"^\d\..*$", sec["texte"], re.M)
+
+
+def reponse_sans_llm(e, h):
+    """Réponses par intention quand aucun LLM n'est configuré (aucune invention : que des faits)."""
+    q = e["question"].lower()
+    # 1) question sur un capteur
+    m = re.search(r"\b(s\d{1,2})\b", q)
+    if m and m.group(1) in outils.NOMS_CAPTEURS:
+        c = m.group(1)
+        secs = [x["ref"] for x in outils.manuel([c], "") if not x["ref"].startswith("GEN")]
+        return f"**{c}** = {outils.NOMS_CAPTEURS[c]}. Sections du manuel qui l'utilisent : {', '.join(secs) or 'aucune'}."
+    # 2) question sur un moteur précis
+    if "flotte" not in h:
+        if h.get("statut") == "inconnu":
+            return f"Le moteur {e['unit']} n'est pas suivi pour l'instant (aucune donnée reçue)."
+        fac = e["diag"].get("facteurs", [])
+        ref, etapes = _etapes(e["sections"])
+        lignes = [f"**Moteur {e['unit']}** : RUL prédite **{h['rul']:.0f} cycles** au cycle {h['cycle']}, "
+                  f"statut **{h['statut'].upper()}**."]
+        if fac:
+            lignes.append("Capteurs qui rapprochent la panne (explication du modèle) :")
+            lignes += [f"- {x['nom']} : {x['contribution_cycles']:+.1f} cycles" for x in fac[:4]]
+        if h["statut"] == "vert":
+            lignes.append("Aucune intervention nécessaire : surveillance normale (GEN-01).")
+        elif ref:
+            prio = "P1" if h["rul"] < 15 else "P2" if h["rul"] < 30 else "P3"
+            lignes.append(f"Procédure **{ref}** (priorité {prio}) :")
+            lignes += [f"  {x}" for x in etapes]
+        return "\n".join(lignes)
+    # 3) questions sur la flotte
+    f = h["flotte"]
+    rouges, oranges = f.get("rouge", []), f.get("orange", [])
+    if re.search(r"critique|rouge|urgent|priorit|danger|panne|intervenir|orange|risque", q):
+        if not rouges and not oranges:
+            return "Aucun moteur critique : toute la flotte est au vert."
+        lignes = [f"**{len(rouges)} moteur(s) rouge(s)** (intervention obligatoire, GEN-01) :"]
+        lignes += [f"- moteur {u} : RUL {r:.0f} cycles ({'P1' if r < 15 else 'P2'})" for u, r in rouges]
+        if oranges:
+            lignes.append(f"**{len(oranges)} moteur(s) orange(s)** (inspection à planifier) :")
+            lignes += [f"- moteur {u} : RUL {r:.0f} cycles" for u, r in oranges]
+        lignes.append("Demandez « Pourquoi le moteur N est rouge ? » pour le détail.")
+        return "\n".join(lignes)
+    if re.search(r"flotte|combien|état|etat|résumé|resume|global|moteurs", q):
+        total = sum(len(v) for v in f.values())
+        return (f"Flotte de **{total} moteurs** : 🟢 {len(f.get('vert', []))} vert · 🟠 {len(oranges)} orange · "
+                f"🔴 {len(rouges)} rouge. Le plus critique : "
+                + (f"moteur {rouges[0][0]} (RUL {rouges[0][1]:.0f})." if rouges else "aucun."))
+    return ("Je suis l'agent de maintenance de la flotte turbofan. Je peux :\n"
+            "- lister les moteurs critiques : « Quels moteurs sont critiques ? »\n"
+            "- expliquer un moteur : « Pourquoi le moteur 31 est rouge ? »\n"
+            "- donner la procédure : « Que faire pour le moteur 1 ? »\n"
+            "- expliquer un capteur : « C'est quoi s11 ? »\n"
+            "_(Mode sans LLM : ajoutez un token Hugging Face pour des réponses rédigées librement.)_")
+
 
 
 def construire():
