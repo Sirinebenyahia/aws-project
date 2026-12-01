@@ -143,6 +143,12 @@ def n_reponse(e: Etat) -> Etat:
         {"role": "system", "content": SYSTEME},
         {"role": "user", "content": f"FAITS :\n{json.dumps(faits, ensure_ascii=False, default=str)}\n\n"
                                     f"EXTRAITS DU MANUEL :\n{extraits}\n\nQUESTION : {e['question']}"}])
+    q = e["question"].lower()
+    if rep is None and "flotte" in h and not re.search(r"critique|rouge|orange|flotte|moteur|état|etat|panne|rul", q):
+        rep = ("Je suis l'agent de maintenance de la flotte turbofan. Je peux vous dire quels moteurs sont "
+               "critiques, expliquer pourquoi un moteur est rouge (capteurs en cause) et indiquer la procédure "
+               "du manuel. Exemples : « Quels moteurs sont critiques ? », « Pourquoi le moteur 31 est rouge ? ». "
+               "(Mode sans LLM : configurez HF_TOKEN pour des réponses rédigées.)")
     if rep is None:
         if "flotte" in h:
             f = h["flotte"]
