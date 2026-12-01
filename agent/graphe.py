@@ -6,7 +6,7 @@ Deux modes :
   - question : {"question": "Pourquoi le moteur 31 est rouge ?", "unit": 31}  (dashboard)
       contexte -> manuel (RAG) -> réponse (LLM)
 
-LLM : Hugging Face (API compatible OpenAI). Sans HF_TOKEN, ou si le LLM échoue,
+LLM : Hugging Face ou Groq (API compatible OpenAI, Llama 3.1). Sans clé, ou si le LLM échoue,
 l'agent rédige avec un modèle de texte : le pipeline ne s'arrête jamais.
 """
 import json
@@ -19,9 +19,15 @@ from langgraph.graph import END, START, StateGraph
 
 import outils
 
-HF_TOKEN = os.environ.get("HF_TOKEN", "")
-HF_MODEL = os.environ.get("HF_MODEL", "Qwen/Qwen2.5-7B-Instruct")
-HF_URL = "https://router.huggingface.co/v1/chat/completions"
+HF_TOKEN = os.environ.get("HF_TOKEN", "")   # clé du fournisseur LLM : hf_... (Hugging Face) ou gsk_... (Groq)
+if HF_TOKEN.startswith("gsk_"):             # Groq : modèles open source (Llama 3.1), offre gratuite
+    HF_URL = "https://api.groq.com/openai/v1/chat/completions"
+    HF_MODEL = os.environ.get("HF_MODEL", "llama-3.1-8b-instant")
+    _SECOURS = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+else:                                       # Hugging Face Inference Providers
+    HF_URL = "https://router.huggingface.co/v1/chat/completions"
+    HF_MODEL = os.environ.get("HF_MODEL", "Qwen/Qwen2.5-7B-Instruct")
+    _SECOURS = ["Qwen/Qwen2.5-7B-Instruct", "meta-llama/Llama-3.1-8B-Instruct", "openai/gpt-oss-20b"]
 
 COMPOSANTS = {"HPC-01": "Compresseur haute pression (HPC)", "FAN-01": "Soufflante (Fan)",
               "LPC-01": "Compresseur basse pression (LPC)", "HPT-01": "Turbine haute pression (HPT)",
@@ -48,7 +54,7 @@ class Etat(TypedDict, total=False):
     llm: str
 
 
-MODELES_SECOURS = ["Qwen/Qwen2.5-7B-Instruct", "meta-llama/Llama-3.1-8B-Instruct", "openai/gpt-oss-20b"]
+MODELES_SECOURS = _SECOURS
 _modele_ok = {}
 
 
