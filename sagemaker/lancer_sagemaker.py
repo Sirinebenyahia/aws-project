@@ -1,6 +1,9 @@
-"""Étape B : à exécuter DANS le notebook SageMaker (Learner Lab, us-east-1).
+"""Étape B : à exécuter depuis le PC (VS Code) ou un notebook SageMaker (Learner Lab, us-east-1).
 
-Usage (terminal Jupyter, depuis la racine du repo) :
+Depuis le PC : copier les identifiants "AWS Details > AWS CLI" du Learner Lab dans
+~/.aws/credentials (ils expirent à la fin de chaque session de 4 h).
+
+Usage (depuis la racine du repo) :
     python sagemaker/lancer_sagemaker.py upload     # data/ -> S3
     python sagemaker/lancer_sagemaker.py train      # Training Job ml.m5.large
     python sagemaker/lancer_sagemaker.py deploy     # endpoint turbofan-rul (FACTURÉ À L'HEURE)
@@ -24,8 +27,11 @@ INSTANCE = "ml.m5.large"          # autorisé dans le Learner Lab
 VERSION_XGB = "1.7-1"
 
 session = sagemaker.Session(boto3.Session(region_name=REGION))
-ROLE = sagemaker.get_execution_role()          # = LabRole dans le Learner Lab
-COMPTE = boto3.client("sts").get_caller_identity()["Account"]
+COMPTE = boto3.client("sts", region_name=REGION).get_caller_identity()["Account"]
+try:
+    ROLE = sagemaker.get_execution_role()      # dans un notebook SageMaker
+except Exception:
+    ROLE = f"arn:aws:iam::{COMPTE}:role/LabRole"   # depuis le PC (VS Code)
 BUCKET = f"turbofan-pdm-{COMPTE}"              # nom de bucket unique
 ICI = os.path.dirname(os.path.abspath(__file__))
 RACINE = os.path.dirname(ICI)
@@ -50,9 +56,8 @@ def train():
         framework_version=VERSION_XGB, role=ROLE, instance_count=1, instance_type=INSTANCE,
         output_path=f"s3://{BUCKET}/models/", base_job_name="turbofan-xgb",
         sagemaker_session=session, max_run=3600,
-        metric_definitions=[{"Name": "test_rmse", "Regex": r"test_rmse=([0-9.]+);"},
-                            {"Name": "test_nasa_score", "Regex": r"test_nasa_score=([0-9.]+);"},
-                            {"Name": "val_rmse", "Regex": r"val_rmse=([0-9.]+);"}],
+        # pas de metric_definitions : refusées par le conteneur XGBoost intégré.
+        # Les métriques sont dans les logs et dans output/output.tar.gz (metriques.json).
     )
     est.fit({"train": f"s3://{BUCKET}/raw/train/", "test": f"s3://{BUCKET}/raw/test/"})
     open(FICHIER_JOB, "w").write(est.latest_training_job.name)
