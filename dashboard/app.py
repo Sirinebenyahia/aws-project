@@ -77,12 +77,12 @@ if vue == "Flotte":
         st.subheader("RUL prédite par moteur")
         st.bar_chart(df.set_index("unit")["rul"].sort_index())
         st.subheader("Détail")
-        st.dataframe(
-            df[["unit", "cycle", "rul", "statut", "maj"]].rename(columns={
-                "unit": "Moteur", "cycle": "Cycle", "rul": "RUL (cycles)", "statut": "Statut",
-                "maj": "Mise à jour"}).style.map(
-                lambda v: f"color: {COULEURS.get(v, 'inherit')}; font-weight: bold", subset=["Statut"]),
-            hide_index=True, use_container_width=True)
+        pastille = {"vert": "🟢 vert", "orange": "🟠 orange", "rouge": "🔴 rouge"}
+        tab = df[["unit", "cycle", "rul", "statut", "maj"]].copy()
+        tab["statut"] = tab["statut"].map(lambda v: pastille.get(v, v))
+        st.dataframe(tab.rename(columns={"unit": "Moteur", "cycle": "Cycle", "rul": "RUL (cycles)",
+                                         "statut": "Statut", "maj": "Mise à jour"}),
+                     hide_index=True, use_container_width=True)
 
 elif vue == "Moteur":
     if df.empty:
