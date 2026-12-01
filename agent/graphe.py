@@ -20,10 +20,10 @@ from langgraph.graph import END, START, StateGraph
 import outils
 
 HF_TOKEN = os.environ.get("HF_TOKEN", "")   # clé du fournisseur LLM : hf_... (Hugging Face) ou gsk_... (Groq)
-if HF_TOKEN.startswith("gsk_"):             # Groq : modèles open source (Llama 3.1), offre gratuite
+if HF_TOKEN.startswith("gsk_"):             # Groq : modèles open source (gpt-oss, Qwen), offre gratuite
     HF_URL = "https://api.groq.com/openai/v1/chat/completions"
-    HF_MODEL = os.environ.get("HF_MODEL", "llama-3.1-8b-instant")
-    _SECOURS = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+    HF_MODEL = os.environ.get("HF_MODEL", "openai/gpt-oss-120b")
+    _SECOURS = ["openai/gpt-oss-20b", "qwen/qwen3.8-27b", "llama-3.3-70b-versatile"]
 else:                                       # Hugging Face Inference Providers
     HF_URL = "https://router.huggingface.co/v1/chat/completions"
     HF_MODEL = os.environ.get("HF_MODEL", "Qwen/Qwen2.5-7B-Instruct")
@@ -38,6 +38,17 @@ SYSTEME = """Tu es un ingénieur de maintenance aéronautique. Règles strictes 
 - Ne cite que des références de sections et de tâches présentes dans les extraits du manuel.
 - Si une information manque, écris "non disponible" au lieu de l'inventer.
 - Réponds en français, de façon concise et factuelle."""
+
+SYSTEME_CHAT = """Tu es l'agent IA de maintenance d'une flotte de moteurs turbofan (projet de maintenance
+prédictive, données NASA C-MAPSS FD001). Un modèle XGBoost prédit la RUL (nombre de vols restants avant
+panne) ; statuts : vert RUL > 60, orange 30-60, rouge < 30. Tu sais : lister les moteurs critiques, expliquer
+pourquoi un moteur se dégrade (contribution des capteurs), donner la procédure du manuel, expliquer les
+capteurs (s2 T24, s3 T30, s4 T50, s7 P30, s8 Nf, s9 Nc, s11 Ps30, s12 phi, s13 NRf, s14 NRc, s15 BPR,
+s17 htBleed, s20 W31, s21 W32). Règles :
+- Pour les moteurs, RUL, statuts et capteurs en cause : utilise UNIQUEMENT les FAITS fournis.
+- Pour les procédures et références : utilise UNIQUEMENT les extraits du manuel ; n'invente aucune référence.
+- Si on te salue ou te demande qui tu es, présente-toi et tes capacités en 2-3 phrases.
+- Réponds en français, en Markdown, de façon concise (8 lignes max)."""
 
 
 class Etat(TypedDict, total=False):
@@ -65,14 +76,18 @@ def appeler_llm(messages, max_tokens=500):
     candidats = [_modele_ok.get("nom")] if _modele_ok.get("nom") else []
     candidats += [m for m in [HF_MODEL] + MODELES_SECOURS if m not in candidats]
     for modele in candidats:
+        corps = {"model": modele, "messages": messages, "max_tokens": max_tokens, "temperature": 0.2}
+        if "gpt-oss" in modele:              # modèle à raisonnement : on limite la réflexion
+            corps.update(reasoning_effort="low", max_tokens=max_tokens + 1500)
         req = urllib.request.Request(
-            HF_URL, method="POST",
-            data=json.dumps({"model": modele, "messages": messages, "max_tokens": max_tokens,
-                             "temperature": 0.2}).encode(),
-            headers={"Authorization": f"Bearer {HF_TOKEN}", "Content-Type": "application/json"})
+            HF_URL, method="POST", data=json.dumps(corps).encode(),
+            headers={"Authorization": f"Bearer {HF_TOKEN}", "Content-Type": "application/json",
+                     "User-Agent": "turbofan-agent"})
         try:
             with urllib.request.urlopen(req, timeout=40) as r:
-                texte = json.loads(r.read())["choices"][0]["message"]["content"].strip()
+                texte = (json.loads(r.read())["choices"][0]["message"].get("content") or "").strip()
+            if not texte:
+                raise ValueError("réponse vide")
             _modele_ok["nom"] = modele
             return texte
         except Exception as ex:               # modèle indisponible : on essaie le suivant
@@ -122,9 +137,11 @@ def n_redaction(e: Etat) -> Etat:
             "Rédige deux parties, sans rien d'autre :\nANALYSE: (3 phrases max : quel composant se dégrade "
             "et pourquoi, d'après les capteurs)\nACTIONS: (liste numérotée des étapes du manuel à appliquer, "
             "avec leur référence, et le délai imposé par la priorité)"}])
-    m = re.search(r"ANALYSE\s*:?(.*?)ACTIONS\s*:?(.*)", texte or "", re.S | re.I)
+    m = re.search(r"ANALYSE\W*(.*?)\W*ACTIONS\W*(.*)", texte or "", re.S | re.I)
     if m:
-        analyse, actions, redige = m.group(1).strip(), m.group(2).strip(), f"agent IA ({nom_llm()})"
+        def propre(t):
+            return t.strip().strip("*#: \n").strip()
+        analyse, actions, redige = propre(m.group(1)), propre(m.group(2)), f"agent IA ({nom_llm()})"
     else:
         noms = ", ".join(f["nom"] for f in facteurs[:3]) or "non disponible"
         analyse = (f"RUL prédite de {rul:.0f} cycles (seuil rouge : 30). Les capteurs qui tirent le plus la "
@@ -158,10 +175,15 @@ def n_contexte(e: Etat) -> Etat:
 def n_reponse(e: Etat) -> Etat:
     h = dict(e["histo"])
     h.pop("fenetre", None)
-    faits = {"donnees": h, "explication_modele": e.get("diag")}
+    diag = e.get("diag") or {}
+    if "rul" in h and h.get("statut") != "inconnu":   # faits sans ambiguïté, priorité déjà calculée
+        h["priorite_ticket"] = _priorite(h["rul"]) if h["rul"] < 30 else ("P3" if h["rul"] <= 60 else "aucune")
+    faits = {"donnees": h,
+             "capteurs_qui_rapprochent_la_panne": diag.get("facteurs", []),
+             "rul_moyenne_de_la_flotte": diag.get("rul_moyenne_flotte")}
     extraits = "\n\n".join(s["texte"] for s in e["sections"])
     rep = appeler_llm([
-        {"role": "system", "content": SYSTEME},
+        {"role": "system", "content": SYSTEME_CHAT},
         {"role": "user", "content": f"FAITS :\n{json.dumps(faits, ensure_ascii=False, default=str)}\n\n"
                                     f"EXTRAITS DU MANUEL :\n{extraits}\n\nQUESTION : {e['question']}"}])
     if rep is None:

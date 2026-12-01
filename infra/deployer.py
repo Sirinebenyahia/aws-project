@@ -166,7 +166,7 @@ def agent(hf_token=""):
         if "HF_TOKEN" in ancien.get("Environment", {}).get("Variables", {}):
             env["HF_TOKEN"] = ancien["Environment"]["Variables"]["HF_TOKEN"]
     _deployer_lambda(AGENT, "graphe.handler", env, s3_key="code/turbofan-agent.zip", timeout=120, memoire=512)
-    fournisseur = "Groq (Llama 3.1)" if env.get("HF_TOKEN", "").startswith("gsk_") else "Hugging Face"
+    fournisseur = "Groq (gpt-oss-120b, open source)" if env.get("HF_TOKEN", "").startswith("gsk_") else "Hugging Face"
     print("Agent prêt" + (f" avec LLM {fournisseur}." if "HF_TOKEN" in env else " (sans LLM : tickets rédigés par modèle de texte)."))
     lambda_()                                # relie le processor à l'agent
 
