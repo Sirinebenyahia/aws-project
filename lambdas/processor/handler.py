@@ -101,7 +101,9 @@ def handler(event, context):
 
 
 def _alerter(p):
-    if SNS_TOPIC_ARN:
+    if AGENT_FUNCTION:                       # étape E : l'agent rédige le ticket et envoie l'email
+        _lambda.invoke(FunctionName=AGENT_FUNCTION, InvocationType="Event", Payload=json.dumps(p))
+    elif SNS_TOPIC_ARN:                      # sans agent : alerte simple
         _sns.publish(
             TopicArn=SNS_TOPIC_ARN,
             Subject=f"[turbofan] Moteur {p['unit']} CRITIQUE (RUL {p['rul']:.0f} cycles)",
@@ -109,9 +111,6 @@ def _alerter(p):
                      f"RUL prédite : {p['rul']:.1f} cycles (seuil : 30).\n"
                      f"Une intervention de maintenance doit être planifiée."),
         )
-    if AGENT_FUNCTION:                       # étape E : l'agent rédige le ticket
-        _lambda.invoke(FunctionName=AGENT_FUNCTION, InvocationType="Event",
-                       Payload=json.dumps(p))
 
 
 def _archiver(records, predictions):

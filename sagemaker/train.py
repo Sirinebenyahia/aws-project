@@ -74,7 +74,17 @@ if __name__ == "__main__":
     print(f"test_rmse={metriques['test_rmse']:.3f}; test_nasa_score={metriques['test_nasa_score']:.1f};")
 
     os.makedirs(a.model_dir, exist_ok=True)
-    model.get_booster().save_model(os.path.join(a.model_dir, "xgboost-model"))
+    booster = model.get_booster()
+    booster.save_model(os.path.join(a.model_dir, "xgboost-model"))
+    # arbres au format JSON : l'agent IA s'en sert pour expliquer chaque prédiction
+    # (contributions par feature) sans avoir besoin d'installer xgboost dans la Lambda.
+    if model.best_iteration is not None:
+        booster = booster[: model.best_iteration + 1]
+    base = json.loads(booster.save_config())["learner"]["learner_model_param"]["base_score"]
+    base = float(str(base).strip("[]"))   # "1.2E2" (xgboost 1.7) ou "[1.2E2]" (xgboost 3)
+    json.dump({"base_score": base, "features": FEATURES,
+               "arbres": [json.loads(t) for t in booster.get_dump(with_stats=True, dump_format="json")]},
+              open(os.path.join(a.model_dir, "arbres.json"), "w"))
     out_dir = os.environ.get("SM_OUTPUT_DATA_DIR", a.model_dir)
     os.makedirs(out_dir, exist_ok=True)
     json.dump({"features": FEATURES, **metriques},

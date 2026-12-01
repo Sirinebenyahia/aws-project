@@ -8,6 +8,15 @@
     python infra/deployer.py ec2                    # EC2 t3.small avec Docker + Kafka + le repo
     python infra/deployer.py status                 # état de toutes les briques
     python infra/deployer.py stop-ec2               # arrête l'EC2 (fin de séance)
+  Étape E (agent IA) :
+    python infra/deployer.py agent [hf_token]       # Lambda turbofan-agent (LangGraph), reliée au processor
+    python infra/deployer.py test-agent 31          # rédige un ticket pour le moteur 31 + email
+    python infra/deployer.py ask "Quels moteurs sont critiques ?"
+  Étape F :
+    python infra/deployer.py rapport                # Lambda + règle EventBridge 8 h
+    python infra/deployer.py test-rapport           # envoie le rapport tout de suite
+    python infra/deployer.py glue                   # Glue crawler + base Athena 'turbofan'
+    python infra/deployer.py dashboard              # ouvre le port 8501 de l'EC2, affiche l'URL
 """
 import io
 import json
@@ -74,26 +83,168 @@ def _zip_lambda():
     return buf.getvalue()
 
 
-def lambda_():
-    lam = s.client("lambda")
-    env = {"Variables": {"ENDPOINT": "turbofan-rul", "BUCKET": BUCKET, "SNS_TOPIC_ARN": topic_arn(),
-                         "TABLE_WINDOW": "turbofan-engine-window",
-                         "TABLE_STATE": "turbofan-engine-state"}}
-    code = _zip_lambda()
+def _existe(nom):
     try:
-        lam.get_function(FunctionName=FONCTION)
-        lam.update_function_code(FunctionName=FONCTION, ZipFile=code)
-        lam.get_waiter("function_updated_v2").wait(FunctionName=FONCTION)
-        lam.update_function_configuration(FunctionName=FONCTION, Environment=env)
-        print(f"{FONCTION} : mise à jour")
-    except lam.exceptions.ResourceNotFoundException:
-        lam.create_function(FunctionName=FONCTION, Runtime="python3.12", Role=ROLE_ARN,
-                            Handler="handler.handler", Code={"ZipFile": code},
-                            Timeout=60, MemorySize=256, Environment=env)
-        print(f"{FONCTION} : créée")
-    lam.get_waiter("function_active_v2").wait(FunctionName=FONCTION)
-    lam.get_waiter("function_updated_v2").wait(FunctionName=FONCTION)
-    print("Lambda prête.")
+        s.client("lambda").get_function(FunctionName=nom)
+        return True
+    except Exception:
+        return False
+
+
+def _deployer_lambda(nom, handler, env, zip_bytes=None, s3_key=None, timeout=60, memoire=256):
+    lam = s.client("lambda")
+    code = {"ZipFile": zip_bytes} if zip_bytes else {"S3Bucket": BUCKET, "S3Key": s3_key}
+    if _existe(nom):
+        lam.update_function_code(FunctionName=nom, **code)
+        lam.get_waiter("function_updated_v2").wait(FunctionName=nom)
+        lam.update_function_configuration(FunctionName=nom, Environment={"Variables": env},
+                                          Timeout=timeout, MemorySize=memoire, Handler=handler)
+        print(f"{nom} : mise à jour")
+    else:
+        lam.create_function(FunctionName=nom, Runtime="python3.12", Role=ROLE_ARN, Handler=handler,
+                            Code=code, Timeout=timeout, MemorySize=memoire, Environment={"Variables": env})
+        print(f"{nom} : créée")
+    lam.get_waiter("function_active_v2").wait(FunctionName=nom)
+    lam.get_waiter("function_updated_v2").wait(FunctionName=nom)
+
+
+def lambda_():
+    env = {"ENDPOINT": "turbofan-rul", "BUCKET": BUCKET, "SNS_TOPIC_ARN": topic_arn(),
+           "TABLE_WINDOW": "turbofan-engine-window", "TABLE_STATE": "turbofan-engine-state"}
+    if _existe(AGENT):                       # l'agent rédige les tickets et envoie les emails
+        env["AGENT_FUNCTION"] = AGENT
+    _deployer_lambda(FONCTION, "handler.handler", env, zip_bytes=_zip_lambda())
+    print("Lambda prête." + (" (reliée à l'agent IA)" if "AGENT_FUNCTION" in env else ""))
+
+
+# ------------------------------------------------------------------ étape E : agent
+AGENT = "turbofan-agent"
+
+
+def _arbres_vers_s3():
+    """Copie arbres.json (exporté par train.py) du dernier Training Job vers s3://BUCKET/models/."""
+    import tarfile
+    sm = s.client("sagemaker")
+    jobs = sm.list_training_jobs(NameContains="turbofan-xgb", StatusEquals="Completed",
+                                 SortBy="CreationTime", SortOrder="Descending")["TrainingJobSummaries"]
+    if not jobs:
+        sys.exit("Aucun Training Job terminé : lance d'abord python sagemaker/lancer_sagemaker.py train")
+    art = sm.describe_training_job(TrainingJobName=jobs[0]["TrainingJobName"])["ModelArtifacts"]["S3ModelArtifacts"]
+    b, k = art.replace("s3://", "").split("/", 1)
+    tar = io.BytesIO(s.client("s3").get_object(Bucket=b, Key=k)["Body"].read())
+    with tarfile.open(fileobj=tar) as t:
+        if "arbres.json" not in t.getnames():
+            sys.exit("Ce modèle n'a pas arbres.json : relance l'entraînement (git pull puis "
+                     "lancer_sagemaker.py delete / train / deploy).")
+        s.client("s3").put_object(Bucket=BUCKET, Key="models/arbres.json", Body=t.extractfile("arbres.json").read())
+    print(f"Explication du modèle : arbres.json copié depuis {jobs[0]['TrainingJobName']}")
+
+
+def agent(hf_token=""):
+    import shutil
+    import subprocess
+    import tempfile
+    _arbres_vers_s3()
+    build = tempfile.mkdtemp()
+    print("Installation de LangGraph pour Lambda (Python 3.12, Linux)...")
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "langgraph", "--target", build,
+                    "--platform", "manylinux2014_x86_64", "--implementation", "cp",
+                    "--python-version", "3.12", "--only-binary=:all:"], check=True)
+    for src, dst in [("agent/graphe.py", "graphe.py"), ("agent/outils.py", "outils.py"),
+                     ("rag/manual/manuel.md", "manuel.md"), ("common/__init__.py", "common/__init__.py"),
+                     ("common/features.py", "common/features.py"),
+                     ("common/explication.py", "common/explication.py")]:
+        os.makedirs(os.path.dirname(os.path.join(build, dst)) or build, exist_ok=True)
+        shutil.copy(os.path.join(RACINE, src), os.path.join(build, dst))
+    archive = shutil.make_archive(os.path.join(tempfile.gettempdir(), "turbofan-agent"), "zip", build)
+    s.client("s3").upload_file(archive, BUCKET, "code/turbofan-agent.zip")
+    env = {"BUCKET": BUCKET, "SNS_TOPIC_ARN": topic_arn()}
+    if hf_token:
+        env["HF_TOKEN"] = hf_token
+    elif _existe(AGENT):                     # garder le token déjà configuré
+        ancien = s.client("lambda").get_function_configuration(FunctionName=AGENT)
+        if "HF_TOKEN" in ancien.get("Environment", {}).get("Variables", {}):
+            env["HF_TOKEN"] = ancien["Environment"]["Variables"]["HF_TOKEN"]
+    _deployer_lambda(AGENT, "graphe.handler", env, s3_key="code/turbofan-agent.zip", timeout=120, memoire=512)
+    print("Agent prêt" + (" avec LLM Hugging Face." if "HF_TOKEN" in env else " (sans LLM : tickets rédigés par modèle de texte)."))
+    lambda_()                                # relie le processor à l'agent
+
+
+def test_agent(unit=31):
+    etat = s.resource("dynamodb").Table("turbofan-engine-state").get_item(Key={"unit": unit}).get("Item")
+    if not etat:
+        sys.exit(f"Moteur {unit} inconnu : lance d'abord python infra/deployer.py test-lambda {unit}")
+    rep = s.client("lambda").invoke(FunctionName=AGENT, Payload=json.dumps(
+        {"unit": unit, "cycle": int(etat["cycle"]), "rul": float(etat["rul"])}))
+    res = json.loads(rep["Payload"].read())
+    print(json.dumps(res, indent=2, ensure_ascii=False, default=str))
+
+
+def demander(question):
+    rep = s.client("lambda").invoke(FunctionName=AGENT, Payload=json.dumps({"question": question}))
+    print(json.loads(rep["Payload"].read()).get("reponse"))
+
+
+# ------------------------------------------------------------------ étape F : rapport 8 h
+RAPPORT = "turbofan-daily-report"
+
+
+def rapport():
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.write(os.path.join(RACINE, "lambdas", "rapport", "handler.py"), "handler.py")
+    _deployer_lambda(RAPPORT, "handler.handler", {"SNS_TOPIC_ARN": topic_arn()}, zip_bytes=buf.getvalue())
+    ev, lam = s.client("events"), s.client("lambda")
+    # 8 h à Tunis (UTC+1) = 7 h UTC
+    regle = ev.put_rule(Name="turbofan-rapport-8h", ScheduleExpression="cron(0 7 * * ? *)", State="ENABLED",
+                        Description="Rapport quotidien de la flotte turbofan à 8 h (heure de Tunis)")
+    arn = lam.get_function(FunctionName=RAPPORT)["Configuration"]["FunctionArn"]
+    ev.put_targets(Rule="turbofan-rapport-8h", Targets=[{"Id": "rapport", "Arn": arn}])
+    try:
+        lam.add_permission(FunctionName=RAPPORT, StatementId="eventbridge-8h", Action="lambda:InvokeFunction",
+                           Principal="events.amazonaws.com", SourceArn=regle["RuleArn"])
+    except lam.exceptions.ResourceConflictException:
+        pass
+    print("Règle EventBridge turbofan-rapport-8h : tous les jours à 8 h (Tunis).")
+
+
+def test_rapport():
+    rep = s.client("lambda").invoke(FunctionName=RAPPORT, Payload=b"{}")
+    print(json.loads(rep["Payload"].read()).get("rapport"))
+
+
+# ------------------------------------------------------------------ Glue + Athena
+def glue():
+    g = s.client("glue")
+    try:
+        g.create_database(DatabaseInput={"Name": "turbofan"})
+    except g.exceptions.AlreadyExistsException:
+        pass
+    try:
+        g.create_crawler(Name="turbofan-predictions", Role=ROLE_ARN, DatabaseName="turbofan",
+                         Targets={"S3Targets": [{"Path": f"s3://{BUCKET}/processed/predictions/"},
+                                                {"Path": f"s3://{BUCKET}/raw/telemetry/"}]})
+    except g.exceptions.AlreadyExistsException:
+        pass
+    g.start_crawler(Name="turbofan-predictions")
+    print("Crawler lancé (~1 min). Ensuite, dans Athena (résultats : "
+          f"s3://{BUCKET}/athena/), base 'turbofan' :\n"
+          "  SELECT unit, min(rul) AS rul_min, max(cycle) AS dernier_cycle FROM predictions GROUP BY unit ORDER BY rul_min;")
+
+
+# ------------------------------------------------------------------ dashboard
+def dashboard():
+    ec2 = s.client("ec2")
+    sg = ec2.describe_security_groups(Filters=[{"Name": "group-name", "Values": ["turbofan-kafka-sg"]}])[
+        "SecurityGroups"][0]["GroupId"]
+    try:
+        ec2.authorize_security_group_ingress(GroupId=sg, IpPermissions=[{
+            "IpProtocol": "tcp", "FromPort": 8501, "ToPort": 8501, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}])
+    except ec2.exceptions.ClientError:
+        pass
+    i = _instance()
+    ip = i.get("PublicIpAddress") if i else None
+    print(f"Port 8501 ouvert. Dashboard : http://{ip}:8501" if ip else "EC2 éteinte : python infra/deployer.py ec2")
 
 
 def test_lambda(unit=24):
@@ -223,5 +374,19 @@ if __name__ == "__main__":
         stop_ec2()
     elif cmd == "status":
         status()
+    elif cmd == "agent":
+        agent(sys.argv[2] if len(sys.argv) > 2 else "")
+    elif cmd == "test-agent":
+        test_agent(int(sys.argv[2]) if len(sys.argv) > 2 else 31)
+    elif cmd == "ask" and len(sys.argv) > 2:
+        demander(" ".join(sys.argv[2:]))
+    elif cmd == "rapport":
+        rapport()
+    elif cmd == "test-rapport":
+        test_rapport()
+    elif cmd == "glue":
+        glue()
+    elif cmd == "dashboard":
+        dashboard()
     else:
         sys.exit(__doc__)
