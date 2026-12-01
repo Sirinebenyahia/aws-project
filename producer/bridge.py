@@ -7,6 +7,7 @@ de façon synchrone (l'ordre des cycles de chaque moteur est conservé).
 """
 import argparse
 import json
+import time
 
 import boto3
 from kafka import KafkaConsumer
@@ -36,8 +37,12 @@ if __name__ == "__main__":
         rep = lam.invoke(FunctionName=a.fonction, Payload=json.dumps({"records": records}))
         res = json.loads(rep["Payload"].read())
         if rep.get("FunctionError"):
-            print("ERREUR Lambda :", res)
-            continue                      # on ne valide pas : les messages seront relus
+            print("ERREUR Lambda :", res.get("errorMessage", res))
+            print("  -> nouvel essai dans 10 s (endpoint SageMaker déployé ?)")
+            for tp, lot in paquets.items():   # on revient en arrière : rien n'est perdu
+                cons.seek(tp, lot[0].offset)
+            time.sleep(10)
+            continue
         cons.commit()
         for p in res.get("predictions", []):
             print(f"moteur {p['unit']:>3} cycle {p['cycle']:>3}  RUL={p['rul']:6.1f}  {p['statut']}")

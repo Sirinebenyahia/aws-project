@@ -56,6 +56,7 @@ def handler(event, context):
         par_moteur.setdefault(int(r["unit"]), []).append(r)
 
     a_predire = []          # (unit, cycle, ts, features)
+    nouvelles_fenetres = []
     for unit, msgs in par_moteur.items():
         item = t_win.get_item(Key={"unit": unit}).get("Item")
         fen = json.loads(item["fenetre"]) if item else []
@@ -70,11 +71,15 @@ def handler(event, context):
             dernier = c
             if len(fen) == FENETRE:
                 a_predire.append((unit, c, m.get("ts", ""), features_fenetre(fen)))
-        t_win.put_item(Item={"unit": unit, "dernier_cycle": dernier, "fenetre": json.dumps(fen)})
+        nouvelles_fenetres.append({"unit": unit, "dernier_cycle": dernier, "fenetre": json.dumps(fen)})
 
     predictions, alertes = [], []
+    # prédiction AVANT d'enregistrer les fenêtres : si l'endpoint échoue,
+    # rien n'est enregistré et le paquet pourra être rejoué tel quel.
+    ruls = _predire([f for *_, f in a_predire]) if a_predire else []
+    for item in nouvelles_fenetres:
+        t_win.put_item(Item=item)
     if a_predire:
-        ruls = _predire([f for *_, f in a_predire])
         dernieres = {}
         for (unit, cycle, ts, _), rul in zip(a_predire, ruls):
             p = {"unit": unit, "cycle": cycle, "rul": round(rul, 1), "statut": statut(rul), "ts": ts}
