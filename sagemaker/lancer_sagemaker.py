@@ -64,7 +64,20 @@ def train():
     print("Modèle :", est.model_data)
 
 
+def _statut_endpoint():
+    try:
+        return boto3.client("sagemaker", region_name=REGION).describe_endpoint(
+            EndpointName=ENDPOINT)["EndpointStatus"]
+    except Exception:
+        return None
+
+
 def deploy():
+    st = _statut_endpoint()
+    if st in ("InService", "Creating", "Updating"):
+        print(f"Endpoint {ENDPOINT} déjà présent ({st}) : rien à faire. PENSE À LE SUPPRIMER EN FIN DE SÉANCE.")
+        return
+    delete(silencieux=True)                  # restes d'une séance précédente (endpoint en échec, config)
     job = open(FICHIER_JOB).read().strip()
     model_data = session.describe_training_job(job)["ModelArtifacts"]["S3ModelArtifacts"]
     model = XGBoostModel(
@@ -93,11 +106,25 @@ def test(unit=1):
     print(f"Moteur {unit} : RUL prédite = {rul:.1f} | vraie = {vraie[unit - 1]} | statut = {statut(rul)}")
 
 
-def delete():
+def delete(silencieux=False):
+    """Supprime l'endpoint puis sa configuration ; ignore ce qui n'existe déjà plus."""
+    import time
     sm = boto3.client("sagemaker", region_name=REGION)
-    sm.delete_endpoint(EndpointName=ENDPOINT)
-    sm.delete_endpoint_config(EndpointConfigName=ENDPOINT)
-    print(f"Endpoint {ENDPOINT} supprimé (le modèle reste sur S3).")
+    supprime = False
+    try:
+        sm.delete_endpoint(EndpointName=ENDPOINT)
+        supprime = True
+        while _statut_endpoint() is not None:   # attendre la disparition avant de toucher la config
+            time.sleep(5)
+    except sm.exceptions.ClientError:
+        pass
+    try:
+        sm.delete_endpoint_config(EndpointConfigName=ENDPOINT)
+    except sm.exceptions.ClientError:
+        pass
+    if not silencieux:
+        print(f"Endpoint {ENDPOINT} supprimé (le modèle reste sur S3)." if supprime
+              else f"Aucun endpoint {ENDPOINT} en service (configuration nettoyée).")
 
 
 if __name__ == "__main__":
